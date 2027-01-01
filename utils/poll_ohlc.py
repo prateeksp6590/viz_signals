@@ -71,15 +71,26 @@ OHLC_URL = 'https://api.upstox.com/v3/market-quote/ohlc'
 GREEK_URL = 'https://api.upstox.com/v3/market-quote/option-greek'
 
 # PER-EXCHANGE HOURS, NOT ONE WINDOW.
-# MCX trades 09:00-23:30; NSE/BSE derivatives 09:15-15:40 (15:40 since the Closing
-# Auction Session took effect 2026-08-03 — see influx_writer.NSE_BSE_CLOSE).
-# A single 09:15-15:40 window would silently drop ~8 hours of commodity candles
-# every day while appearing to work, which is precisely the shape of the
-# NSE_BSE_CLOSE bug that cost 13 sessions of closing data. Open at 09:00 for MCX.
-SESSION_OPEN = os.getenv('POLL_SESSION_OPEN', '09:00')
-EXCHANGE_CLOSE_RAW = os.getenv('POLL_EXCHANGE_CLOSE',
-                               'NSE:15:40,BSE:15:40,MCX:23:30')
+# NSE/BSE derivatives 09:15-15:40 (15:40 since the Closing Auction Session took
+# effect 2026-08-03 — see influx_writer.NSE_BSE_CLOSE).
+#
+# THIS TABLE IS ALSO THE EXCHANGE FILTER: a key whose exchange has no entry is not
+# polled. MCX was dropped 2027-01-01, but 6 MCX keys were still in the list that
+# day. They kept the process alive to 23:30, their candles stopped at 16:58, five
+# empty polls -> exit 1 -> Restart=on-failure -> the same alert every ~5.5 minutes.
+# To bring MCX back: POLL_EXCHANGE_CLOSE=NSE:15:40,BSE:15:40,MCX:23:30 and
+# POLL_SESSION_OPEN=09:00 (MCX opens 09:00) in viz_signals/.env.
+SESSION_OPEN = os.getenv('POLL_SESSION_OPEN', '09:15')
+EXCHANGE_CLOSE_RAW = os.getenv('POLL_EXCHANGE_CLOSE', 'NSE:15:40,BSE:15:40')
 VIX_KEY = 'NSE_INDEX|India VIX'
+
+# WHEN AN EMPTY POLL COUNTS AS A FAILURE: only inside an exchange's continuous
+# session. At the edges — the first minutes after 09:15, the 15:30-15:40 closing
+# auction — a minute with no new candle is normal. MCX used to hide this by always
+# having a fresh candle; with NSE/BSE alone, these edges would raise a false
+# "FAILED" alert every morning and every afternoon.
+CORE_HOURS_RAW = os.getenv('POLL_CORE_HOURS',
+                           'NSE:09:20-15:30,BSE:09:20-15:30,MCX:09:05-23:25')
 
 
 def _hhmm(s: str, default: dt_time) -> dt_time:
@@ -97,6 +108,13 @@ for _p in EXCHANGE_CLOSE_RAW.split(','):
     if len(_b) == 3:
         EXCHANGE_CLOSE[_b[0].strip().upper()] = _hhmm(f'{_b[1]}:{_b[2]}',
                                                       dt_time(15, 40))
+CORE_HOURS = {}
+for _p in CORE_HOURS_RAW.split(','):
+    _ex, _, _rng = _p.partition(':')                 # 'NSE', '09:20-15:30'
+    _lo, _, _hi = _rng.partition('-')
+    if _ex.strip() and _lo and _hi:
+        CORE_HOURS[_ex.strip().upper()] = (_hhmm(_lo, dt_time(9, 20)),
+                                           _hhmm(_hi, dt_time(15, 30)))
 
 
 def exchange_of(key: str) -> str:
@@ -114,6 +132,24 @@ def key_open(key: str, when=None) -> bool:
 
 def any_open(keys, when=None) -> bool:
     return any(key_open(k, when) for k in keys)
+
+
+def in_core(keys, when=None) -> bool:
+    """True if any polled exchange is inside its continuous session (CORE_HOURS)."""
+    n = when or _now()
+    if n.weekday() >= 5:
+        return False
+    for e in {exchange_of(k) for k in keys}:
+        lo, hi = CORE_HOURS.get(e, (dt_time(9, 20), dt_time(15, 30)))
+        if lo <= n.time() <= hi:
+            return True
+    return False
+
+
+def last_close_of(keys) -> dt_time:
+    ex = {exchange_of(k) for k in keys}
+    return max((EXCHANGE_CLOSE.get(e, dt_time(15, 40)) for e in ex),
+               default=dt_time(15, 40))
 
 POLL_OFFSET_SECS = 5      # poll at :05 past the minute so prev_ohlc is settled
 MAX_CONSECUTIVE_FAIL = 5  # then exit non-zero and let OnFailure alert
@@ -396,6 +432,13 @@ def load_token(wait_secs: int = 0) -> str:
         time.sleep(15)
 
 
+def _mtime(path):
+    try:
+        return path.stat().st_mtime if path else None
+    except OSError:
+        return None
+
+
 def env_list(path: Path, key: str) -> list:
     """Comma-separated value out of a .env, without sourcing it.
 
@@ -468,24 +511,35 @@ def symbol_map_for(keys, master_dir) -> dict:
     return out
 
 
-def load_keys(args) -> list:
+def hedge_env_path() -> Path:
+    return Path(os.getenv('VIZHEDGE_DIR', str(Path.home() / 'viz_hedge'))) / '.env'
+
+
+def load_keys(args, verbose: bool = True) -> list:
     """Everything the FEEDER subscribes to, not just what vizsignals analyses.
 
     ANALYZE_INSTRUMENTS is the SENSEX chain the engine scores. SUBSCRIBE_INSTRUMENTS
-    is the full feed — NSE, BSE and MCX. For an OHLC archive we want the latter, so
-    viz_hedge's .env is the primary source and vizsignals' settings is the fallback.
+    is the full feed. For an OHLC archive we want the latter, so viz_hedge's .env is
+    the primary source and vizsignals' settings is the fallback. Keys on exchanges
+    missing from POLL_EXCHANGE_CLOSE are dropped (see that block).
     """
-    import os as _os
     if args.instruments:
         keys = [k.strip() for k in args.instruments.split(',') if k.strip()]
     else:
-        hedge = Path(_os.getenv('VIZHEDGE_DIR', str(Path.home() / 'viz_hedge')))
-        keys = env_list(hedge / '.env', 'SUBSCRIBE_INSTRUMENTS')
-        src = f'{hedge}/.env SUBSCRIBE_INSTRUMENTS'
+        keys = env_list(hedge_env_path(), 'SUBSCRIBE_INSTRUMENTS')
+        src = f'{hedge_env_path()} SUBSCRIBE_INSTRUMENTS'
         if not keys:
             keys = list(getattr(settings, 'ANALYZE_INSTRUMENTS', []) or [])
             src = 'settings.ANALYZE_INSTRUMENTS'
-        print(f'  instruments from {src}')
+        if verbose:
+            print(f'  instruments from {src}')
+    skipped = sorted({exchange_of(k) for k in keys if exchange_of(k) not in EXCHANGE_CLOSE})
+    if skipped:
+        n = sum(1 for k in keys if exchange_of(k) not in EXCHANGE_CLOSE)
+        keys = [k for k in keys if exchange_of(k) in EXCHANGE_CLOSE]
+        if verbose:
+            print(f'  skipping {n} key(s) on {", ".join(skipped)} '
+                  f'(not in POLL_EXCHANGE_CLOSE)')
     if args.vix and VIX_KEY not in keys:
         keys.append(VIX_KEY)
     if not keys:
@@ -537,11 +591,34 @@ def main() -> int:
           f'bucket={a.bucket}, {"DRY RUN" if a.dry_run else "writing"}')
     print(f'  open {MARKET_OPEN:%H:%M}, closes  {hours}')
 
-    last_close = max(EXCHANGE_CLOSE.get(e, dt_time(15, 40)) for e in by_exch) \
-        if by_exch else dt_time(15, 40)
+    last_close = last_close_of(keys)
+
+    # RE-READ THE LIST WHEN PREP REWRITES IT. The timer starts this at 08:58; prep
+    # writes today's chain into viz_hedge/.env at ~09:09, AFTER the token this process
+    # waits for. Reading the list once at startup meant every session polled the
+    # PREVIOUS day's strikes — after an expiry, contracts that no longer trade.
+    env_path = None if a.instruments else hedge_env_path()
+    env_mtime = _mtime(env_path)
 
     fails = polls = 0
     while True:
+        m = _mtime(env_path)
+        # >5s old: don't read a file prep is still in the middle of writing
+        if m and m != env_mtime and time.time() - m > 5:
+            env_mtime = m
+            new = load_keys(a, verbose=False)
+            if new and set(new) != set(poller.keys):
+                added = len(set(new) - set(poller.keys))
+                removed = len(set(poller.keys) - set(new))
+                poller.keys = list(dict.fromkeys(new))
+                poller.symbol_map = symbol_map_for(poller.keys,
+                                                   find_master_dir(a.master_dir))
+                keys = poller.keys
+                last_close = last_close_of(keys)
+                print(f'  {_now():%H:%M:%S}  instrument list reloaded: {len(keys)} keys '
+                      f'(+{added} -{removed}), symbol map '
+                      f'{len(poller.symbol_map)}/{len(keys)}')
+
         if not (a.ignore_hours or any_open(keys)):
             if a.once:
                 print('  no exchange open — use --ignore-hours to poll anyway')
@@ -555,7 +632,10 @@ def main() -> int:
 
         try:
             rows = poller.poll_once(a.ignore_hours)
-            if not rows:
+            if not rows and not (a.ignore_hours or in_core(keys)):
+                print(f'  {_now():%H:%M:%S}  no new candle (outside core hours — '
+                      f'not counted as a failure)')
+            elif not rows:
                 fails += 1
                 print(f'  {_now():%H:%M:%S}  NO CANDLES ({fails}/{MAX_CONSECUTIVE_FAIL})',
                       file=sys.stderr)
