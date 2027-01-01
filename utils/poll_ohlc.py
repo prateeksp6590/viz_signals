@@ -83,6 +83,11 @@ GREEK_URL = 'https://api.upstox.com/v3/market-quote/option-greek'
 SESSION_OPEN = os.getenv('POLL_SESSION_OPEN', '09:15')
 EXCHANGE_CLOSE_RAW = os.getenv('POLL_EXCHANGE_CLOSE', 'NSE:15:40,BSE:15:40')
 VIX_KEY = 'NSE_INDEX|India VIX'
+# The feeder subscribes to SENSEX OPTIONS only, so the index itself was stored nowhere
+# until 2027-01-01. The end-of-day dashboard charts it above the option. The symbol is
+# pinned here, not read from the master, so the measurement is always 'BSE_SENSEX'.
+SENSEX_KEY = 'BSE_INDEX|SENSEX'
+INDEX_SYMBOLS = {SENSEX_KEY: 'SENSEX'}
 
 # WHEN AN EMPTY POLL COUNTS AS A FAILURE: only inside an exchange's continuous
 # session. At the edges — the first minutes after 09:15, the 15:30-15:40 closing
@@ -363,7 +368,7 @@ def write_influx(rows: list, bucket: str) -> int:
         p = (Point(r['measurement'])
              .tag('instrument_key', r['instrument_key'])
              .tag('segment', str(r['instrument_key']).split('|')[0])
-             .tag('source', 'poller')
+             .tag('source', r.get('source', 'poller'))      # fill_ohlcv: 'backfill'
              .field('open', r['open']).field('high', r['high'])
              .field('low', r['low']).field('close', r['close'])
              .field('volume', r['volume']).field('ts_start', float(r['ts_start']))
@@ -492,7 +497,9 @@ def symbol_map_for(keys, master_dir) -> dict:
     Reading the master directly covers all of them.
     """
     import json
-    want, out = set(keys), {}
+    want = set(keys)
+    pinned = {k: s for k, s in INDEX_SYMBOLS.items() if k in want}
+    out = dict(pinned)
     if not master_dir:
         return out
     for p in sorted(Path(master_dir).glob('*.json')):
@@ -508,6 +515,7 @@ def symbol_map_for(keys, master_dir) -> dict:
             k = r.get('instrument_key')
             if k in want and r.get('trading_symbol'):
                 out[k] = r['trading_symbol']
+    out.update(pinned)
     return out
 
 
@@ -542,6 +550,8 @@ def load_keys(args, verbose: bool = True) -> list:
                   f'(not in POLL_EXCHANGE_CLOSE)')
     if args.vix and VIX_KEY not in keys:
         keys.append(VIX_KEY)
+    if not args.instruments and SENSEX_KEY not in keys and 'BSE' in EXCHANGE_CLOSE:
+        keys.append(SENSEX_KEY)
     if not keys:
         raise SystemExit('No instruments. Pass --instruments, or set '
                          'SUBSCRIBE_INSTRUMENTS in viz_hedge/.env.')
