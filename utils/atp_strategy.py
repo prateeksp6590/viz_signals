@@ -3,6 +3,8 @@
 
     python utils/atp_strategy.py --days 20261231 20270101 --export ~/atp_ticks
     python utils/atp_strategy.py --from 20261201 --to 20270101        # many sessions
+    python utils/atp_strategy.py --from 20260820 --to 20270101 --grid ~/atp_grid
+                                      # also saves each day's 1-second prices (small)
 
 THE IDEA (Prateek, 2027-01-02)
 ------------------------------
@@ -223,16 +225,57 @@ def one_at_a_time(book: list, rule: tuple, k: dict = P, plan: bool = False) -> l
     return out
 
 
+BANDS = [-1e9, -10, -5, -2, 2, 5, 10, 15, 1e9]                # price vs ATP at entry, %
+BAND_NAMES = ['< -10%', '-10..-5', '-5..-2', '-2..+2', '+2..+5', '+5..+10', '+10..+15', '> +15%']
+
+
+def is_expiry(name: str, day: str) -> bool:
+    """'BSE_SENSEX 82100 PE 07 JAN 27' on 20270107 -> True"""
+    return datetime.strptime(' '.join(name.split()[-3:]).title(), '%d %b %y').strftime('%Y%m%d') == day
+
+
 KINDS = ['RECLAIM', 'RECLAIM +angle', 'BREAKUP', 'BREAKUP +angle', 'rising (no ATP)']
 
 
-class Tally:
+class Gaps:
+    def report_gaps(self, line: str) -> None:
+        """Is an entry far above ATP worse? Same +85/-25 exit for every row."""
+        g = pd.DataFrame(self.gaps, columns=['day', 'expiry', 'kind', 'gap', 'pts', 'hit'])
+        if g.empty:
+            return
+        g['band'] = pd.cut(g['gap'], BANDS, labels=BAND_NAMES)
+        print(f"\n{line}\nPRICE vs ATP AT ENTRY (target 85, stop 25, 60 min; avg points after slippage)\n{line}")
+        print(f"  {'':<12}" + ''.join(f'{x:>26}' for x in ('random entry', 'rising (no ATP)', 'RECLAIM')))
+        print(f"  {'band':<12}" + ''.join(f"{'n':>9}{'+85':>7}{'avg':>10}" for _ in range(3)))
+        for b in BAND_NAMES:
+            row = f'  {b:<12}'
+            for kind in ('random', 'rising (no ATP)', 'RECLAIM'):
+                x = g[(g.kind == kind) & (g.band == b)]
+                row += (f'{len(x):>9}{100 * x.hit.mean():>6.0f}%{x.pts.mean():>+10.1f}' if len(x) else f"{'-':>26}")
+            print(row)
+        for kind in ('random', 'rising (no ATP)'):
+            x = g[g.kind == kind].assign(far=lambda d: d.gap > 10)
+            a = x.pivot_table(index='day', columns='far', values='pts').dropna()
+            if len(a):
+                print(f"  {kind}: entries more than 10% above ATP did worse than the rest on "
+                      f"{int((a[True] < a[False]).sum())} of {len(a)} days")
+        print('  RECLAIM by type of day:')
+        for flag, text in ((True, 'expiry day'), (False, 'other days')):
+            for kind in ('RECLAIM', 'random'):
+                x = g[(g.kind == kind) & (g.expiry == flag)]
+                if len(x):
+                    print(f'    {text:<12}{kind:<10}{x.day.nunique():>4} days {len(x):>7} entries'
+                          f'{100 * x.hit.mean():>6.0f}% reached +85 {x.pts.mean():>+7.1f} avg pts')
+
+
+class Tally(Gaps):
     """Adds one day at a time and keeps only the trades, not the ticks."""
 
     def __init__(self, k: dict = P, seed: int = 7):
         self.k, self.rng, self.days = k, np.random.default_rng(seed), []
         self.best = {x: [] for x in KINDS + ['random']}      # (best points, clean +85)
         self.tr = {}                                         # (exit, kind, how) -> trades
+        self.gaps = []                                       # (day, expiry, kind, gap %, pts, hit)
 
     def add(self, day: str, opts: dict) -> None:
         k = self.k
@@ -250,6 +293,10 @@ class Tally:
                     r = trade(g, i, (85, 25, None, None, 3600), dict(k, slip=0))
                     if np.isfinite(up) and r:
                         self.best[kind].append((up, r['why'] == 'target'))
+                    r = trade(g, i, (85, 25, None, None, 3600), k)
+                    if r and kind in ('RECLAIM', 'rising (no ATP)', 'random'):
+                        self.gaps.append((day, is_expiry(n, day), kind, 100 * (g['p'][i] / g['atp'][i] - 1),
+                                          r['pts'], r['why'] == 'target'))
             for ename, rule in EXITS.items():
                 def put(how, rows):
                     for r in rows:
@@ -287,6 +334,7 @@ class Tally:
                 print(f'  {text}')
                 for kind in kinds:
                     print(summarise(self.tr.get((ename, kind, how), []), kind))
+        self.report_gaps(line)
         ename = next(iter(EXITS))
         for kind in KINDS[:4]:
             tr, by = self.tr.get((ename, kind, 'plan'), []), {}
@@ -303,6 +351,23 @@ class Tally:
                           f"{r['why']:<6} {r['held'] // 60:>3}m{r['held'] % 60:02d}s  {r['net']:>+10,.0f}")
             else:
                 print('    ' + '  '.join(f"{d[4:]} {sum(r['net'] for r in v):+,.0f}" for d, v in sorted(by.items())))
+
+
+def save_grid(folder: str, day: str, opts: dict) -> Path:
+    out = Path(folder).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    names = sorted(opts)
+    col = lambda f, t: np.stack([opts[n][f] for n in names]).astype(t)
+    np.savez_compressed(out / f'{day}.npz', names=np.array(names), n=[opts[n]['n'] for n in names],
+                        p=col('p', np.float32), atp=col('atp', np.float32),
+                        age=np.minimum(np.stack([opts[n]['age'] for n in names]), 65000).astype(np.uint16))
+    return out / f'{day}.npz'
+
+
+def load_grid(path) -> dict:
+    z, t = np.load(path), np.arange(OPEN_S, CLOSE_S + 1)
+    return {str(n): {'t': t, 'p': z['p'][j].astype(float), 'atp': z['atp'][j].astype(float),
+                     'age': z['age'][j].astype(float), 'n': int(z['n'][j])} for j, n in enumerate(z['names'])}
 
 
 # -------------------------------------------------------------------------------- data
@@ -337,11 +402,15 @@ def main() -> int:
     ap.add_argument('--days', nargs='*', default=[], help='YYYYMMDD ...')
     ap.add_argument('--from', dest='d0', help='YYYYMMDD')
     ap.add_argument('--to', dest='d1', help='YYYYMMDD')
+    ap.add_argument('--grid', help='also save 1-second prices here, one small .npz per day')
     ap.add_argument('--export', help='also save the ticks here, one .csv.gz per day')
     a = ap.parse_args()
     import _bootstrap                                        # noqa: F401
+    import warnings
     from influxdb_client import InfluxDBClient
+    from influxdb_client.client.warnings import MissingPivotFunction
     from src.config import settings
+    warnings.simplefilter('ignore', MissingPivotFunction)    # one column, nothing to pivot
     days = list(a.days)
     if a.d0 and a.d1:
         d, end = (datetime.strptime(x, '%Y%m%d') for x in (a.d0, a.d1))
@@ -360,6 +429,8 @@ def main() -> int:
             print(f'{d}: {len(raw)} options, {sum(len(l) for l, _ in raw.values()):,} ticks', flush=True)
             if g:
                 tally.add(d, g)
+                if a.grid:
+                    save_grid(a.grid, d, g)
             if a.export and raw:
                 out = Path(a.export).expanduser()
                 out.mkdir(parents=True, exist_ok=True)
